@@ -2,6 +2,7 @@
 "use strict";
 const $=id=>document.getElementById(id),cfg=window.SAVAGE_CONFIG;
 let token=localStorage.getItem("savage_token")||"",me=null,data=null,employees=[],noticeShownKey="";
+let sessionGeneration=0;
 const esc=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const money=x=>"$"+Math.round(Number(x||0)).toLocaleString("zh-TW");
 const taipeiDate=d=>new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Taipei",year:"numeric",month:"2-digit",day:"2-digit"}).format(d);
@@ -29,12 +30,15 @@ function hideStatus(delay=0){
 }
 
 async function api(mode,p={}) {
+  const generation=sessionGeneration;
+  if(!token && !["publicConfig","login"].includes(mode))throw Error("請重新登入");
   const r=await fetch(cfg.API_URL,{
     method:"POST",
     headers:{"Content-Type":"text/plain;charset=utf-8"},
     body:JSON.stringify({mode,token,...p})
   });
   const j=await r.json();
+  if(generation!==sessionGeneration)throw Error("登入工作階段已變更");
   if(!j.ok)throw Error(j.message||"操作失敗");
   return j;
 }
@@ -195,6 +199,7 @@ function page(n) {
 }
 
 async function boot() {
+  const generation=sessionGeneration;
   ["offDate","oilDate","shiftDate"].forEach(id=>{
     if($(id))$(id).value=today();
   });
@@ -212,12 +217,13 @@ async function boot() {
       await refresh();
       await linkOneSignalUser(me);
     }catch(e){
-      await logout();
+      if(generation===sessionGeneration)await logout();
     }
   }
 }
 
 async function login() {
+  if($("loginBtn").disabled || me)return;
   const name=$("loginName").value;
   const pin=$("loginPin").value;
 
@@ -229,12 +235,15 @@ async function login() {
     return;
   }
 
+  const generation=++sessionGeneration;
+  $("loginPin").value="";
   $("loginBtn").disabled=true;
   showStatus("loading","登入中","正在確認帳號與密碼，請稍候…");
 
   try{
     const r=await api("login",{name,pin});
 
+    if(generation!==sessionGeneration)return;
     token=r.token;
     localStorage.setItem("savage_token",token);
 
@@ -242,15 +251,18 @@ async function login() {
     data=r;
 
     await linkOneSignalUser(me);
+    if(generation!==sessionGeneration)return;
 
     showStatus("success",`已登入，${me.name}，歡迎回來！`,"");
 
     setTimeout(()=>{
+      if(generation!==sessionGeneration || !me || !token)return;
       showApp();
       renderAll();
       hideStatus();
     },900);
   }catch(e){
+    if(generation!==sessionGeneration)return;
     const msg=e.message||"登入失敗，請稍後再試";
 
     $("loginMsg").textContent=msg;
@@ -263,26 +275,27 @@ async function login() {
 
     hideStatus(2200);
   }finally{
-    $("loginBtn").disabled=false;
+    if(generation===sessionGeneration)$("loginBtn").disabled=false;
   }
 }
 async function logout(){
-  try{
-    await unlinkOneSignalUser();
-  }catch(e){
-    console.warn("解除 OneSignal 身分失敗：",e);
-  }
-
-  token="";
-  me=null;
-  data=null;
+  const oldToken=token;
+  sessionGeneration++;
+  token="";me=null;data=null;employees=[];noticeShownKey="";
   localStorage.removeItem("savage_token");
-
-  $("appView").hidden=true;
-  $("loginView").hidden=false;
-  if($("loginPin"))$("loginPin").value="";
+  $("appView").hidden=true;$("loginView").hidden=false;
+  $("adminTab").hidden=true;$("loginBtn").disabled=false;
+  clearTimeout(hideStatus.t);clearTimeout(toast.t);
+  for(const id of ["page-today","page-month","offList","subAvailable","subList","oilPreview","oilList","salaryResult","employeeList","adminSchedule","adminLeave","adminSubstitute","adminResult","scheduleProgress","conflictBox","shiftEmployee","subShift","subEmployee"]){const el=$(id);if(el)el.innerHTML="";}
+  for(const id of ["hello","todayText","staffMarqueeText","staffNoticeTitle","staffNoticeBody","staffNoticeBlocked","loginMsg","statusTitle","statusMessage","toast"]){const el=$(id);if(el)el.textContent="";}
+  for(const id of ["loginPin","empEditRow","empName","empPin","empId","empMonthly","empHourly","offNote","subNote","oilStart","oilEnd","oilNote","oilPhoto","settingOilPrice","settingEfficiency","noticeTitle","noticeBody","noticeMarqueeText","blockedOffDates","shiftCustom","shiftHours"]){const el=$(id);if(el)el.value="";}
+  for(const id of ["statusModal","staffNoticeModal","pushModal","staffMarquee","toast"]){const el=$(id);if(el)el.hidden=true;}
+  page("today");
+  // This endpoint is available after the coordinated backend upgrade.
+  if(oldToken)fetch(cfg.API_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({mode:"logout",token:oldToken})}).catch(()=>{});
+  try{await unlinkOneSignalUser()}catch(e){console.warn("解除通知身分失敗")}
 }
-function showApp(){$("loginView").hidden=true;$("appView").hidden=false;$("hello").textContent=`${me.name}，你好`;$("todayText").textContent=new Date().toLocaleDateString("zh-TW",{dateStyle:"full"});$("adminTab").hidden=me.role!=="admin";refreshPushUI().catch(()=>{})}
+function showApp(){if(!me||!token)return;$("loginView").hidden=true;$("appView").hidden=false;$("hello").textContent=`${me.name}，你好`;$("todayText").textContent=new Date().toLocaleDateString("zh-TW",{dateStyle:"full"});$("adminTab").hidden=me.role!=="admin";refreshPushUI().catch(()=>{})}
 async function refresh(month){const r=await api("refresh",{month:month||ym()});me=r.user;data=r;showApp();renderAll()}
 function renderAll(){renderStaffNotice();renderToday();renderMonth();renderOff();renderSubstitute();renderOil();renderSalary(data.salary)}
 
@@ -371,7 +384,7 @@ function renderSubstitute(){
 }
 
 function renderOil(){$("oilList").innerHTML=data.oilRows.map(x=>`<div class="card"><b>${x.date}｜${x.km} 公里</b> <span class="badge">${money(x.amount)}</span><div class="muted">${esc(x.note||"")}</div>${x.photoUrl?`<a target="_blank" href="${esc(x.photoUrl)}">查看照片</a>`:""}</div>`).join("")}
-function renderSalary(s){if(!s)return;$("salaryResult").innerHTML=`<div class="card"><h2>${s.month} 薪資明細</h2><div class="shift"><div>計薪時數</div><b>${s.hours}</b></div><div class="shift"><div>基本薪資</div><b>${money(s.basePay)}</b></div><div class="shift"><div>獎金</div><b>${money(s.bonuses)}</b></div><div class="shift"><div>里程補貼</div><b>${money(s.oilSubsidy)}</b></div><div class="shift"><div>扣款</div><b>-${money(s.deductions)}</b></div><div class="salary-total"><span>實領</span><span>${money(s.netPay)}</span></div><button id="downloadPayslip" class="primary" style="margin-top:14px">下載 PDF 薪資條</button><small class="muted">薪資條僅能下載本人資料。</small></div>`;$("downloadPayslip").onclick=downloadPayslip}
+function renderSalary(s){$("salaryResult").innerHTML="";if(!s)return;$("salaryResult").innerHTML=`<div class="card"><h2>${esc(s.month)} 薪資明細</h2><div class="shift"><div>計薪時數</div><b>${esc(s.hours)}</b></div><div class="shift"><div>基本薪資</div><b>${money(s.basePay)}</b></div><div class="shift"><div>獎金</div><b>${money(s.bonuses)}</b></div><div class="shift"><div>里程補貼</div><b>${money(s.oilSubsidy)}</b></div><div class="shift"><div>扣款</div><b>-${money(s.deductions)}</b></div><div class="salary-total"><span>實領</span><span>${money(s.netPay)}</span></div><button id="downloadPayslip" class="primary" style="margin-top:14px">下載 PDF 薪資條</button><small class="muted">薪資條僅能下載本人資料。</small></div>`;$("downloadPayslip").onclick=downloadPayslip}
 async function submitOff(){try{if(validateOffDate())throw Error("這一天設定為禁止排休，請選擇其他日期");await api("offRequest",{date:$("offDate").value,slot:$("offSlot").value,note:$("offNote").value});toast("排假申請已送出");await refresh()}catch(e){toast(e.message)}}
 function toDataUrl(f){return new Promise((res,rej)=>{if(!f)return res("");const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(f)})}
 
@@ -633,7 +646,7 @@ sb=e.target.closest("[data-sub-cancel]");
 if(sb){try{await api("cancelSubstitute",{row:+sb.dataset.subCancel});toast("已取消代班申請");await refresh()}catch(err){toast(err.message)}return}
 sb=e.target.closest("[data-admin-sub]");
 if(sb){try{await api("reviewSubstitute",{row:+sb.dataset.adminSub,status:sb.dataset.adminStatus});toast(sb.dataset.adminStatus==="已核准"?"代班已核准並更新班表":"已拒絕代班");await loadAdmin();await refresh()}catch(err){toast(err.message)}return}
-let b=e.target.closest("[data-off]");if(b){await api("reviewOff",{row:+b.dataset.off,status:b.dataset.status});await loadAdmin();await refresh();return}b=e.target.closest("[data-edit-emp]");if(b){const x=employees.find(v=>v.row==b.dataset.editEmp);if(!x)return;$("empEditRow").value=x.row;$("empName").value=x.name;$("empPin").value=x.pin;$("empRole").value=x.role;$("empSalaryType").value=x.salaryType;$("empId").value=x.id;$("empMonthly").value=x.monthly;$("empHourly").value=x.hourly;return}b=e.target.closest("[data-disable-emp]");if(b){await api("toggleEmployee",{row:+b.dataset.disableEmp});await loadAdmin();return}b=e.target.closest("[data-delete-shift]");if(b){await api("deleteShift",{row:+b.dataset.deleteShift});await loadAdmin();await refresh()}})
+let b=e.target.closest("[data-off]");if(b){await api("reviewOff",{row:+b.dataset.off,status:b.dataset.status});await loadAdmin();await refresh();return}b=e.target.closest("[data-edit-emp]");if(b){const x=employees.find(v=>v.row==b.dataset.editEmp);if(!x)return;$("empEditRow").value=x.row;$("empName").value=x.name;$("empPin").value="";$("empRole").value=x.role;$("empSalaryType").value=x.salaryType;$("empId").value=x.id;$("empMonthly").value=x.monthly;$("empHourly").value=x.hourly;return}b=e.target.closest("[data-disable-emp]");if(b){await api("toggleEmployee",{row:+b.dataset.disableEmp});await loadAdmin();return}b=e.target.closest("[data-delete-shift]");if(b){await api("deleteShift",{row:+b.dataset.deleteShift});await loadAdmin();await refresh()}})
 $("tabs").onclick=e=>{const b=e.target.closest("[data-page]");if(b)page(b.dataset.page)};
 $("loginBtn").onclick=login;$("logoutBtn").onclick=logout;$("offSubmit").onclick=submitOff;$("subSubmit").onclick=submitSubstitute;$("oilSubmit").onclick=submitOil;$("salaryLoad").onclick=loadSalary;
 $("adminLoad").onclick=loadAdmin;$("saveShift").onclick=saveShift;$("saveEmployee").onclick=saveEmployee;$("saveSettings").onclick=saveSettings;$("saveStaffNotice").onclick=()=>saveStaffNotice(false);$("saveAndPushStaffNotice").onclick=()=>saveStaffNotice(true);$("publishSchedule").onclick=publishSchedule;$("exportPayroll").onclick=exportPayroll;
