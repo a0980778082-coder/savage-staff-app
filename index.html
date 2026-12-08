@@ -110,7 +110,7 @@
 <div class="card"><h2>員工管理</h2>
 <input id="empEditRow" type="hidden">
 <label>姓名<input id="empName"></label>
-<div class="grid2"><label>登入密碼<input id="empPin"></label><label>角色<select id="empRole"><option value="staff">員工</option><option value="admin">管理者</option></select></label></div>
+<div class="grid2"><label>登入密碼（編輯留空不變更）<input id="empPin" type="password" autocomplete="new-password"></label><label>角色<select id="empRole"><option value="staff">員工</option><option value="admin">管理者</option></select></label></div>
 <div class="grid2"><label>薪資類型<select id="empSalaryType"><option>時薪</option><option>月薪</option></select></label><label>員工編號<input id="empId"></label></div>
 <div class="grid2"><label>月薪<input id="empMonthly" type="number"></label><label>時薪<input id="empHourly" type="number"></label></div>
 <button id="saveEmployee" class="primary">儲存員工</button><div id="employeeList"></div></div>
