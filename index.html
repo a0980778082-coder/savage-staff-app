@@ -48,7 +48,7 @@
 </div>
 <h1>員工管理系統</h1><div class="login-english">EMPLOYEE MANAGEMENT SYSTEM</div><p class="login-subtitle">排班・考勤・代班・里程・薪資</p>
 <label>姓名<select id="loginName"></select></label>
-<label>密碼<input id="loginPin" type="password" inputmode="numeric"></label>
+<label>密碼<input id="loginPin" type="password" autocomplete="current-password"></label>
 <button id="loginBtn" class="primary">登入</button><p id="loginMsg" class="danger"></p>
 </section>
 
@@ -110,7 +110,7 @@
 <div class="card"><h2>員工管理</h2>
 <input id="empEditRow" type="hidden">
 <label>姓名<input id="empName"></label>
-<div class="grid2"><label>登入密碼<input id="empPin" type="password" autocomplete="new-password" placeholder="新增必填；編輯留空保留原密碼"></label><label>角色<select id="empRole"><option value="staff">員工</option><option value="admin">管理者</option></select></label></div>
+<div class="grid2"><label>登入密碼<input id="empPin" type="password" autocomplete="new-password" minlength="8" placeholder="新增 8～256 字；編輯留空保留原密碼"></label><label>角色<select id="empRole"><option value="staff">員工</option><option value="admin">管理者</option></select></label></div>
 <div class="grid2"><label>薪資類型<select id="empSalaryType"><option>時薪</option><option>月薪</option></select></label><label>員工編號<input id="empId"></label></div>
 <div class="grid2"><label>月薪<input id="empMonthly" type="number"></label><label>時薪<input id="empHourly" type="number"></label></div>
 <button id="saveEmployee" class="primary">儲存員工</button><div id="employeeList"></div></div>
@@ -210,5 +210,6 @@
     <p id="statusMessage">正在確認帳號資料，請稍候…</p>
   </div>
 </div>
-<script src="config.js"></script><script src="app.js?v=20261215-pin-edit1"></script>
+<script src="config.js"></script><script src="app.js?v=20261220-login-protection1"></script>
 </body></html>
+

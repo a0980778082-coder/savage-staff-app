@@ -1,7 +1,10 @@
 (()=>{
 "use strict";
+const safeStore={getItem(k){try{return window.localStorage.getItem(k)}catch(e){return null}},setItem(k,v){try{window.localStorage.setItem(k,v)}catch(e){}},removeItem(k){try{window.localStorage.removeItem(k)}catch(e){}}};
 const $=id=>document.getElementById(id),cfg=window.SAVAGE_CONFIG;
-let token=localStorage.getItem("savage_token")||"",me=null,data=null,employees=[],noticeShownKey="";
+const AUTH_TOKEN_KEY="savage_token";
+let authEpoch=0,pushIdentityQueue=Promise.resolve();
+let token=safeStore.getItem(AUTH_TOKEN_KEY)||"",me=null,data=null,employees=[],noticeShownKey="";
 const esc=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const money=x=>"$"+Math.round(Number(x||0)).toLocaleString("zh-TW");
 const taipeiDate=d=>new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Taipei",year:"numeric",month:"2-digit",day:"2-digit"}).format(d);
@@ -9,7 +12,7 @@ const today=()=>taipeiDate(new Date()),ym=()=>today().slice(0,7);
 const daysInMonth=month=>{const [y,m]=String(month).split("-").map(Number);return y&&m?new Date(y,m,0).getDate():0};
 const progressKey=month=>`savage_schedule_progress_${month}`;
 function nextDate(date){const [y,m,d]=String(date).split("-").map(Number);const n=new Date(Date.UTC(y,m-1,d+1));return n.toISOString().slice(0,10)}
-function toast(t){$("toast").textContent=t;$("toast").hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>$("toast").hidden=true,3000)}
+function toast(t){if(!t)return;$("toast").textContent=t;$("toast").hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>$("toast").hidden=true,3000)}
 function showStatus(type,title,message){
   const modal=$("statusModal"),spinner=$("statusSpinner"),icon=$("statusIcon");
   $("statusTitle").textContent=title;
@@ -29,27 +32,63 @@ function hideStatus(delay=0){
 }
 
 async function api(mode,p={}) {
-  const r=await fetch(cfg.API_URL,{
-    method:"POST",
-    headers:{"Content-Type":"text/plain;charset=utf-8"},
-    body:JSON.stringify({mode,token,...p})
-  });
-  const j=await r.json();
-  if(!j.ok)throw Error(j.message||"操作失敗");
-  return j;
+  const requestedEpoch=authEpoch,requestedToken=mode==="logout"?String(p.token||""):token;
+  const guarded=mode!=="publicConfig"&&mode!=="logout";
+  const isCurrent=()=>authEpoch===requestedEpoch&&token===requestedToken;
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),45000);
+  try {
+    if(!cfg||!cfg.API_URL)throw Error("未載入後端網址，請重新整理網頁。");
+    if(guarded&&mode!=="login"&&!requestedToken){
+      const e=Error("請重新登入後再操作。");e.code="AUTH_REQUIRED";
+      clearSession({message:e.message});e.authCleared=true;throw e;
+    }
+    const r=await fetch(cfg.API_URL,{method:"POST",cache:"no-store",credentials:"omit",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({...p,mode,token:requestedToken}),signal:controller.signal});
+    if(guarded&&!isCurrent())throw sessionChangedError();
+    if(!r.ok)throw Error("後端回應失敗（HTTP "+r.status+"），請稍後重試。");
+    const raw=await r.text();let j;try{j=JSON.parse(raw)}catch(e){throw Error("後端未回傳系統資料，請確認 config.js 的網址及 Apps Script 網頁應用程式存取權限。");}
+    if(guarded&&!isCurrent())throw sessionChangedError();
+    if(!j.ok){
+      const e=Error(j.message||"操作失敗");e.code=String(j.code||j.errorCode||"");
+      if(mode!=="login"&&guarded&&isSessionFailure(e)){
+        clearSession({message:e.message||"登入已失效，請重新登入。"});e.authCleared=true;
+      }
+      throw e;
+    }
+    return j;
+  }catch(e){
+    if(!e.authCleared&&guarded&&!isCurrent())throw sessionChangedError();
+    if(e.name==="AbortError")throw Error("伺服器回應超過45秒，請稍後重試。這不代表密碼錯誤。");
+    if(e instanceof TypeError)throw Error("無法連接員工系統，請檢查網路或後端部署網址。");
+    throw e;
+  }finally{clearTimeout(timer)}
+}
+function sessionChangedError(){const e=Error("");e.code="SESSION_CHANGED";return e}
+function isSessionFailure(e){return ["AUTH_REQUIRED","SESSION_EXPIRED","SESSION_REVOKED"].includes(e.code)||["登入已逾時","帳號權限已變更，請重新登入"].includes(e.message)}
+function handleReauthentication(result){
+  if(!result||result.reauthRequired!==true)return false;
+  const message=result.passwordChanged?"密碼已更新，請重新登入。":"帳號資料已更新，請重新登入。";
+  clearSession({message});toast(message);return true;
 }
 
+function queuePushIdentity(action){
+  window.OneSignalDeferred=window.OneSignalDeferred||[];
+  window.OneSignalDeferred.push(OneSignal=>{
+    pushIdentityQueue=pushIdentityQueue.then(()=>action(OneSignal)).catch(error=>console.warn("推播身分同步失敗：",error));
+    return pushIdentityQueue;
+  });
+}
 async function linkOneSignalUser(user) {
+  const linkEpoch=authEpoch,linkToken=token;
+  if(!user||!linkToken)return;
   try {
     const externalId = user.employeeId
       ? `staff_${user.employeeId}`
       : `staff_${user.name}`;
 
-    window.OneSignalDeferred = window.OneSignalDeferred || [];
-
-    window.OneSignalDeferred.push(async function (OneSignal) {
+    queuePushIdentity(async function (OneSignal) {
+      if(authEpoch!==linkEpoch||token!==linkToken)return;
       await OneSignal.login(externalId);
-
+      if(authEpoch!==linkEpoch||token!==linkToken)return;
       await OneSignal.User.addTags({
         employee_name: user.name,
         employee_id: user.employeeId || "",
@@ -171,10 +210,10 @@ function initPushListeners(){
   });
 }
 async function unlinkOneSignalUser() {
+  const unlinkEpoch=authEpoch;
   try {
-    window.OneSignalDeferred = window.OneSignalDeferred || [];
-
-    window.OneSignalDeferred.push(async function (OneSignal) {
+    queuePushIdentity(async function (OneSignal) {
+      if(authEpoch!==unlinkEpoch||token)return;
       await OneSignal.logout();
       console.log("OneSignal 員工身分已解除");
     });
@@ -212,76 +251,70 @@ async function boot() {
       await refresh();
       await linkOneSignalUser(me);
     }catch(e){
-      await logout();
+      if(e.code!=="SESSION_CHANGED"&&!isSessionFailure(e))throw e;
     }
   }
 }
 
 async function login() {
-  const name=$("loginName").value;
-  const pin=$("loginPin").value;
-
+  const name=$("loginName").value,pin=$("loginPin").value;
   $("loginMsg").textContent="";
-
-  if(!name||!pin){
-    showStatus("error","資料未填完整","請選擇姓名並輸入密碼。");
-    hideStatus(1800);
-    return;
-  }
-
+  if(!name||!pin){showStatus("error","資料未填完整","請選擇姓名並輸入密碼。");hideStatus(1800);return}
+  clearSession();
+  const loginEpoch=authEpoch;
   $("loginBtn").disabled=true;
   showStatus("loading","登入中","正在確認帳號與密碼，請稍候…");
-
   try{
     const r=await api("login",{name,pin});
-
-    token=r.token;
-    localStorage.setItem("savage_token",token);
-
-    me=r.user;
-    data=r;
-
-    await linkOneSignalUser(me);
-
-    showStatus("success",`已登入，${me.name}，歡迎回來！`,"");
-
-    setTimeout(()=>{
-      showApp();
-      renderAll();
-      hideStatus();
-    },900);
+    if(loginEpoch!==authEpoch)return;
+    if(typeof r.token!=="string"||!r.token||!r.user)throw Error("登入回應不完整，請稍後重試。");
+    token=r.token;safeStore.setItem(AUTH_TOKEN_KEY,token);me=r.user;
+    $("loginPin").value="";
+    data=r;showApp();renderAll();hideStatus();
+    void linkOneSignalUser(me);
   }catch(e){
+    if(e.code==="SESSION_CHANGED")return;
     const msg=e.message||"登入失敗，請稍後再試";
-
     $("loginMsg").textContent=msg;
-
-    showStatus(
-      "error",
-      msg.includes("密碼")?"密碼錯誤":"登入失敗",
-      msg
-    );
-
-    hideStatus(2200);
-  }finally{
-    $("loginBtn").disabled=false;
-  }
+    showStatus("error","登入未完成",msg);hideStatus(2200);
+  }finally{if(loginEpoch===authEpoch)$("loginBtn").disabled=false}
+}
+function clearSession({message="",removeStored=true,unlinkPush=true}={}){
+  const previousToken=token;
+  authEpoch++;
+  token="";me=null;data=null;employees=[];noticeShownKey="";
+  const storedToken=safeStore.getItem(AUTH_TOKEN_KEY);
+  if(removeStored&&(!storedToken||storedToken===previousToken))safeStore.removeItem(AUTH_TOKEN_KEY);
+  clearTimeout(hideStatus.t);clearTimeout(toast.t);
+  ["hello","page-today","page-month","offList","subAvailable","subList","oilList","salaryResult","employeeList","adminResult","adminSchedule","adminLeave","adminSubstitute","oilPreview","staffNoticeTitle","staffNoticeBody","staffNoticeBlocked","staffMarqueeText","offRestrictionNotice","conflictBox","scheduleProgress","shiftEmployee","subShift"].forEach(id=>{if($(id))$(id).innerHTML=""});
+  ["loginPin","empEditRow","empName","empPin","empId","empMonthly","empHourly","offNote","subNote","oilStart","oilEnd","oilNote","oilPhoto","noticeTitle","noticeBody","noticeMarqueeText","blockedOffDates"].forEach(id=>{if($(id))$(id).value=""});
+  if($("empRole"))$("empRole").value="staff";
+  if($("empSalaryType"))$("empSalaryType").value="時薪";
+  if($("subEmployee"))$("subEmployee").innerHTML='<option value="">公開徵求代班</option>';
+  ["statusModal","staffNoticeModal","pushModal","staffMarquee","toast","adminTab","dataLoadStatus"].forEach(id=>{if($(id))$(id).hidden=true});
+  $("appView").hidden=true;$("appView").classList.remove("data-pending");
+  $("loginView").hidden=false;$("loginMsg").textContent=message;$("loginBtn").disabled=false;
+  page("today");
+  if(unlinkPush&&(!storedToken||storedToken===previousToken))void unlinkOneSignalUser();
 }
 async function logout(){
+  const logoutToken=token;
+  clearSession({message:"正在登出…"});
+  const logoutEpoch=authEpoch;
+  if(!logoutToken){$("loginMsg").textContent="已登出。";return}
   try{
-    await unlinkOneSignalUser();
+    await api("logout",{token:logoutToken});
+    if(authEpoch===logoutEpoch)$("loginMsg").textContent="已登出。";
   }catch(e){
-    console.warn("解除 OneSignal 身分失敗：",e);
+    if(authEpoch===logoutEpoch)$("loginMsg").textContent="本機已退出，但伺服器登出尚未確認；網路恢復後請重新登入。";
   }
-
-  token="";
-  me=null;
-  data=null;
-  localStorage.removeItem("savage_token");
-
-  $("appView").hidden=true;
-  $("loginView").hidden=false;
-  if($("loginPin"))$("loginPin").value="";
 }
+window.addEventListener("storage",event=>{
+  if(event.key!==AUTH_TOKEN_KEY&&event.key!==null)return;
+  const storedToken=safeStore.getItem(AUTH_TOKEN_KEY)||"";
+  if(storedToken===token)return;
+  clearSession({removeStored:false,unlinkPush:false,message:storedToken?"其他分頁已切換登入，請重新登入以確認身分。":"其他分頁已登出，請重新登入。"});
+});
 function showApp(){$("loginView").hidden=true;$("appView").hidden=false;$("hello").textContent=`${me.name}，你好`;$("todayText").textContent=new Date().toLocaleDateString("zh-TW",{dateStyle:"full"});$("adminTab").hidden=me.role!=="admin";refreshPushUI().catch(()=>{})}
 async function refresh(month){const r=await api("refresh",{month:month||ym()});me=r.user;data=r;showApp();renderAll()}
 function renderAll(){renderStaffNotice();renderToday();renderMonth();renderOff();renderSubstitute();renderOil();renderSalary(data.salary)}
@@ -589,7 +622,19 @@ async function finishShiftDay(){
   await loadAdmin();
   $("shiftDate").scrollIntoView({behavior:"smooth",block:"center"});
 }
-async function saveEmployee(){try{await api("saveEmployee",{row:$("empEditRow").value,name:$("empName").value,pin:$("empPin").value,role:$("empRole").value,salaryType:$("empSalaryType").value,employeeId:$("empId").value,monthly:$("empMonthly").value,hourly:$("empHourly").value});toast("員工資料已儲存");["empEditRow","empName","empPin","empId","empMonthly","empHourly"].forEach(id=>$(id).value="");await loadAdmin()}catch(e){toast(e.message)}}
+async function saveEmployee(){
+  try{
+    const row=$("empEditRow").value,pin=$("empPin").value.trim();
+    if(!row&&!pin)throw Error("新增員工時請設定登入密碼。");
+    const pinLength=Array.from(pin).length;
+    if(pin&&(pinLength<8||pinLength>256))throw Error("新設定的登入密碼需為 8～256 個字元。");
+    const result=await api("saveEmployee",{row,name:$("empName").value,pin,role:$("empRole").value,salaryType:$("empSalaryType").value,employeeId:$("empId").value,monthly:$("empMonthly").value,hourly:$("empHourly").value});
+    if(handleReauthentication(result))return;
+    toast(result.passwordChanged?"員工資料與密碼已更新，該員工需重新登入。":"員工資料已儲存");
+    ["empEditRow","empName","empPin","empId","empMonthly","empHourly"].forEach(id=>$(id).value="");
+    await loadAdmin();
+  }catch(e){toast(e.message)}
+}
 async function saveSettings(){try{await api("saveSettings",{oilPrice:$("settingOilPrice").value,efficiency:$("settingEfficiency").value});toast("設定已儲存")}catch(e){toast(e.message)}}
 async function saveStaffNotice(sendPush=false){
   try{
@@ -633,7 +678,7 @@ sb=e.target.closest("[data-sub-cancel]");
 if(sb){try{await api("cancelSubstitute",{row:+sb.dataset.subCancel});toast("已取消代班申請");await refresh()}catch(err){toast(err.message)}return}
 sb=e.target.closest("[data-admin-sub]");
 if(sb){try{await api("reviewSubstitute",{row:+sb.dataset.adminSub,status:sb.dataset.adminStatus});toast(sb.dataset.adminStatus==="已核准"?"代班已核准並更新班表":"已拒絕代班");await loadAdmin();await refresh()}catch(err){toast(err.message)}return}
-let b=e.target.closest("[data-off]");if(b){await api("reviewOff",{row:+b.dataset.off,status:b.dataset.status});await loadAdmin();await refresh();return}b=e.target.closest("[data-edit-emp]");if(b){const x=employees.find(v=>v.row==b.dataset.editEmp);if(!x)return;$("empEditRow").value=x.row;$("empName").value=x.name;$("empPin").value="";$("empRole").value=x.role;$("empSalaryType").value=x.salaryType;$("empId").value=x.id;$("empMonthly").value=x.monthly;$("empHourly").value=x.hourly;return}b=e.target.closest("[data-disable-emp]");if(b){await api("toggleEmployee",{row:+b.dataset.disableEmp});await loadAdmin();return}b=e.target.closest("[data-delete-shift]");if(b){await api("deleteShift",{row:+b.dataset.deleteShift});await loadAdmin();await refresh()}})
+let b=e.target.closest("[data-off]");if(b){await api("reviewOff",{row:+b.dataset.off,status:b.dataset.status});await loadAdmin();await refresh();return}b=e.target.closest("[data-edit-emp]");if(b){const x=employees.find(v=>v.row==b.dataset.editEmp);if(!x)return;$("empEditRow").value=x.row;$("empName").value=x.name;$("empPin").value="";$("empRole").value=x.role;$("empSalaryType").value=x.salaryType;$("empId").value=x.id;$("empMonthly").value=x.monthly;$("empHourly").value=x.hourly;return}b=e.target.closest("[data-disable-emp]");if(b){const result=await api("toggleEmployee",{row:+b.dataset.disableEmp});if(handleReauthentication(result))return;await loadAdmin();return}b=e.target.closest("[data-delete-shift]");if(b){await api("deleteShift",{row:+b.dataset.deleteShift});await loadAdmin();await refresh()}})
 $("tabs").onclick=e=>{const b=e.target.closest("[data-page]");if(b)page(b.dataset.page)};
 $("loginBtn").onclick=login;$("logoutBtn").onclick=logout;$("offSubmit").onclick=submitOff;$("subSubmit").onclick=submitSubstitute;$("oilSubmit").onclick=submitOil;$("salaryLoad").onclick=loadSalary;
 $("adminLoad").onclick=loadAdmin;$("saveShift").onclick=saveShift;$("saveEmployee").onclick=saveEmployee;$("saveSettings").onclick=saveSettings;$("saveStaffNotice").onclick=()=>saveStaffNotice(false);$("saveAndPushStaffNotice").onclick=()=>saveStaffNotice(true);$("publishSchedule").onclick=publishSchedule;$("exportPayroll").onclick=exportPayroll;
@@ -643,3 +688,4 @@ $("adminMonth").onchange=()=>{const month=$("adminMonth").value,p=getSchedulePro
 $("shiftDate").onchange=checkConflict;$("shiftEmployee").onchange=checkConflict;$("shiftType").onchange=()=>{autoFillShiftHours(true);checkConflict()};$("shiftCustom").oninput=()=>{if($("shiftType").value==="自訂")autoFillShiftHours(true)};$("oilPhoto").onchange=e=>{$("oilPreview").innerHTML=e.target.files[0]?`<img class="photo" src="${URL.createObjectURL(e.target.files[0])}">`:""};
 boot().catch(e=>toast(e.message));
 })();
+
